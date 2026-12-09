@@ -30,41 +30,40 @@ def _rep(byte, n):
     return v
 
 
-_mask_cache = {}
-
-# Fixed gather width: masks are built once for P bits and reused for every
-# maze (they only need to cover the positions where the sparse int has
-# bits). P covers the largest legal grid: 120*121 = 14520 bits < 2**14,
-# sparse width 8*14520 < 2**17.
+# Gather masks: one per doubling stage, shared by every maze (fixed width
+# 2**17 covers the largest legal grid: 120*121 = 14520 bits, sparse width
+# 8*14520 < 2**17). Built lazily, once, by repeated doubling (shift+OR):
+# ~0.1 ms for all 14 stages, versus ~7 ms for the chunk*repunit division
+# and ~100 ms for building a mask set per grid size.
 _GATHER_P = 1 << 17
+_gather_masks = []  # stage i: bits=2**(i+1), spacing=2**(i+3)
 
 
-def _group_mask(spacing, bits):
+def _stage_mask(bits, spacing):
     """Keep the low `bits` of every `spacing`-bit group (width _GATHER_P).
-    Built arithmetically: chunk * repunit. Cached: one division per stage,
-    once per process, instead of once per maze."""
-    key = (spacing, bits)
-    m = _mask_cache.get(key)
-    if m is None:
-        chunk = (1 << bits) - 1
-        groups = _GATHER_P // spacing
-        repunit = ((1 << _GATHER_P) - 1) // ((1 << spacing) - 1)
-        m = chunk * repunit
-        _mask_cache[key] = m
+    Built by repeated doubling: chunk, then OR in shifted copies."""
+    m = (1 << bits) - 1
+    shift = spacing
+    while shift < _GATHER_P:
+        m |= m << shift
+        shift *= 2
     return m
 
 
 def _gather_bits(x, n):
     """x has bits at positions 8*j (j=0..n-1), nothing else set.
-    Returns int with bit j = old bit 8*j. Masks are fixed-width (see
-    _GATHER_P), so they are built once and reused for every maze."""
+    Returns int with bit j = old bit 8*j."""
     bits = 1
     spacing = 8
+    i = 0
     while bits < n:
         x |= x >> (spacing - bits)
         bits *= 2
         spacing *= 2
-        x &= _group_mask(spacing, bits)
+        if i >= len(_gather_masks):
+            _gather_masks.append(_stage_mask(bits, spacing))
+        x &= _gather_masks[i]
+        i += 1
     return x & ((1 << n) - 1)
 
 
@@ -97,11 +96,17 @@ def bfs_bitset(walk, s_bit, e_bit, step):
     Sides strictly alternate (a per-level popcount to pick the smaller
     side cost ~25% of BFS time and bought nothing: total levels is the
     distance either way).
+    Each side keeps `avail` = walk & ~visited, maintained incrementally:
+    the new frontier is always a subset of avail, so avail ^= frontier
+    drops it in one XOR, and each expansion ANDs once against avail
+    instead of `& walk & ~visited` (a NOT plus two ANDs per level).
     Returns distance, None if level budget exceeded, -1 if unreachable."""
     fs = s_bit
     fe = e_bit
     vs = s_bit
     ve = e_bit
+    avs = walk & ~s_bit
+    ave = walk & ~e_bit
     ds = 0
     de = 0
     levels = 0
@@ -113,8 +118,9 @@ def bfs_bitset(walk, s_bit, e_bit, step):
         levels += 1
         if levels > LEVEL_BUDGET:
             return None
-        f = ((fs << 1) | (fs >> 1) | (fs << step) | (fs >> step)) & walk & ~vs
+        f = ((fs << 1) | (fs >> 1) | (fs << step) | (fs >> step)) & avs
         fs = f
+        avs ^= f
         vs |= f
         if f & ve:
             return ds + de
@@ -125,8 +131,9 @@ def bfs_bitset(walk, s_bit, e_bit, step):
         levels += 1
         if levels > LEVEL_BUDGET:
             return None
-        f = ((fe << 1) | (fe >> 1) | (fe << step) | (fe >> step)) & walk & ~ve
+        f = ((fe << 1) | (fe >> 1) | (fe << step) | (fe >> step)) & ave
         fe = f
+        ave ^= f
         ve |= f
         if f & vs:
             return ds + de
